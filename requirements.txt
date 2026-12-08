@@ -3,3 +3,4 @@ uvicorn[standard]==0.55.0
 httpx
 python-dotenv
 x402[fastapi,svm]==2.30.0
+solders==0.29.0

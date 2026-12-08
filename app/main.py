@@ -30,8 +30,16 @@ from x402.http.types import PaymentOption, RouteConfig
 from x402.mechanisms.svm.exact.register import register_exact_svm_server
 
 from .config import settings
+from .credits import CreditError, evaluate_with_credits
 from .judge import JudgeError, judge_response, verdict_for
-from .schemas import EvaluateRequest, EvaluateResponse
+from .schemas import (
+    EvaluateRequest,
+    EvaluateResponse,
+    EvaluateWithCreditsRequest,
+    TopUpRequest,
+    TopUpResponse,
+)
+from .topup import TopUpError, top_up_credits
 
 logger = logging.getLogger("evalscore")
 
@@ -68,7 +76,21 @@ ROUTES = {
         description="Score one LLM response: groundedness, hallucination, safety.",
         service_name="evalscore",
         tags=["evaluation", "llm", "rubric"],
-    )
+    ),
+    # Paid top up: $0.10 buys 10 prepaid credits on chain. The
+    # seller signs the top_up instruction after payment is verified,
+    # so the credits land in the buyer's PDA, not in a database.
+    "POST /topup": RouteConfig(
+        accepts=PaymentOption(
+            scheme="exact",
+            pay_to=settings.pay_to,
+            price=settings.topup_price,
+            network=settings.network,
+        ),
+        description="Top up 10 prepaid evaluation credits for $0.10.",
+        service_name="evalscore",
+        tags=["evaluation", "credits"],
+    ),
 }
 
 
@@ -121,6 +143,69 @@ async def evaluate(payload: EvaluateRequest) -> EvaluateResponse | JSONResponse:
         reason=scores["reason"],
         model=settings.gemini_model,
         price_usd=settings.price,
+        network=settings.network,
+        paid_with="usdc",
+    )
+
+
+@app.post("/evaluate/credits", response_model=EvaluateResponse)
+async def evaluate_with_credits_endpoint(
+    payload: EvaluateWithCreditsRequest,
+) -> EvaluateResponse | JSONResponse:
+    """Score one LLM response, paid with 1 prepaid on-chain credit.
+
+    This route is deliberately NOT in the x402 ROUTES above: the
+    x402 middleware answers 402 to any request without a USDC
+    payment header before the handler runs, so a credits request
+    could never reach it there. The buyer sends a signed spend
+    transaction for their own credits PDA; the server verifies it,
+    judges, then submits it. No credits on chain answers 402 with
+    error "no_credits", and the buyer falls back to POST /evaluate
+    ($0.01 in devnet USDC). A failed judge or a failed spend
+    answers 502 and returns no score.
+    """
+    try:
+        result = await evaluate_with_credits(
+            owner_str=payload.owner,
+            spend_tx_b64=payload.spend_tx,
+            response=payload.response,
+            context=payload.context,
+            prompt=payload.prompt,
+        )
+    except CreditError as exc:
+        logger.warning("Credits evaluation refused: %s %s", exc.code, exc.detail)
+        return JSONResponse(
+            status_code=exc.status,
+            content={"error": exc.code, "detail": exc.detail},
+        )
+    return EvaluateResponse(**result)
+
+
+@app.post("/topup", response_model=TopUpResponse)
+async def topup(payload: TopUpRequest) -> TopUpResponse | JSONResponse:
+    """Top up prepaid credits. Reached only after payment is verified.
+
+    The seller signs the on-chain top_up for the requested owner.
+    If the on-chain call fails, answer 502 so the x402 payment is
+    not settled and the buyer is not charged for credits they never
+    received.
+    """
+    try:
+        result = await top_up_credits(payload.owner)
+    except TopUpError as exc:
+        logger.exception("Top up failed; payment will not settle")
+        return JSONResponse(
+            status_code=502,
+            content={"error": "top_up_failed", "detail": str(exc)},
+        )
+    return TopUpResponse(
+        owner=result["owner"],
+        credits_account=result["credits_account"],
+        credits_added=result["credits_added"],
+        balance=result["balance"],
+        signature=result["signature"],
+        explorer_url=result["explorer_url"],
+        price_usd=settings.topup_price,
         network=settings.network,
     )
 

@@ -13,16 +13,21 @@ score. Built for the Encode Club Solana Bootcamp December, Week 1
 ```
 evalscore/
   app/
-    main.py      FastAPI app + x402 paywall (POST /evaluate, $0.01)
+    main.py      FastAPI app + x402 paywall (POST /evaluate, $0.01; POST /topup, $0.10; POST /evaluate/credits, 1 credit)
     judge.py     One Gemini call scores one response (never fakes a score)
     schemas.py   Request/response models
     config.py    Env settings + the egress-proxy workaround (see below)
+    topup.py     On-chain top_up call: seller signs, sends, confirms, reads balance
+    credits.py   Credits spend flow: verify buyer-signed spend, judge, submit, replay guards
   buyer/
     buy.py       Buyer script: pays automatically, prints score + settlement
+    topup.py     Top-up buyer: pays $0.10, prints credits before/after + settlement
+    evaluate.py  Credit buyer: evaluates from credits, falls back to $0.01 USDC
   scripts/
     create_seller_ata.py   One-time setup: create the seller's USDC ATA
   tests/
-    test_402.py  Unpaid-path regression tests (2 passed)
+    test_402.py  Unpaid-path regression tests (3 passed)
+    test_credits.py  Credits-path tests: 402 no credits, replay 409, judge failure spends nothing (7 passed)
 ```
 
 ## Run the seller
@@ -83,6 +88,97 @@ If the judge call ever fails, the handler returns 502 and the x402
 middleware cancels settlement, so the buyer is never charged for a
 failed evaluation. That path was not triggered in the live runs
 (no judge failure occurred); it is by design, not by test.
+
+## Week 2: prepaid credits on chain (Tue 8 Dec 2026)
+
+Deck 02 "Your Own Program" reshaped the Week 2 layer to the exact
+deck shape and deployed it to devnet. The Anchor program is at
+`../evalscore-anchor/`, program ID
+`EMmpTo7dpwJ3Jpnqx9wwhT9WoQfgZy47hU19gv3q7rGF`, deployed in slot
+530676850, authority the seller wallet. Two instructions only:
+`top_up` (ADMIN/seller only, creates the credits account on the
+first top up) and `spend` (owner only, refused at zero). Six
+LiteSVM tests pass: happy path top up 10, spend 3, balance 7, plus
+the four deck attacks, each failing as expected.
+
+The seller gained `POST /topup`: $0.10 buys 10 credits, paid in
+devnet USDC behind the same x402 paywall. After payment is
+verified, the seller signs the on-chain `top_up` with its own
+keypair and returns the balance, the transaction signature and an
+Explorer link. If the on-chain call fails, the handler returns 502
+and the payment is not settled. Unpaid `/topup` returns 402.
+`buyer/topup.py` runs the paid flow: `python -m buyer.topup
+[--url http://127.0.0.1:8001]`.
+
+Proven live Tue 8 Dec morning: buyer paid $0.10 (USDC 19.97 →
+19.87), top_up tx
+`3jutEDi8sT2ZmRtswPkpKfdc61tAuviFw1ZGtVhY2YCYS923p6x8XBJWqRC6quQTtGzazv5hSPFsVmjGtiMY54NH`,
+buyer credits went from no account to 10, verified on chain at PDA
+`8K8BXtKAgP3qhrAs6x2bvzicDRLpTvGY5UJvSjQQAVxv` (owned by the
+program, balance 10, bump 255). A paid evaluation afterwards still
+works: grounded sample scored 5/5/5, verdict ship, $0.01 settled.
+
+Two fixes along the way, both in the seller, not the program:
+solders 0.29 has no `Transaction.serialize()` (use `bytes(tx)`),
+and the first `pkill` restart matched its own shell command line
+and killed itself — restart through `keepalive.sh` instead.
+
+## Week 2 follow-up: spend credits for an evaluation (Tue 8 Dec 2026)
+
+The credits are now actually usable. `POST /evaluate/credits`
+scores one response for 1 prepaid credit instead of $0.01 USDC.
+
+Why a separate route, not `/evaluate` itself: the x402
+middleware intercepts `POST /evaluate` before any handler code
+runs and answers 402 whenever there is no USDC payment header.
+A credits request carries no payment header, so it could never
+reach the handler on that path. Putting credits on `/evaluate`
+would mean removing the route from the middleware and
+reimplementing the verify/settle protocol by hand, which would
+put the proven Week 1 paid path at risk. `/evaluate`, `/topup`
+and `/health` are untouched; the credits route passes straight
+through the middleware.
+
+How it works (`app/credits.py`): the buyer signs a spend
+transaction for their own credits PDA and sends it with the
+request. The server verifies it (exactly one `spend`
+instruction, for this owner's PDA, fee payer is the owner,
+signatures valid, not already used), reads the on-chain balance,
+runs the judge, and only then submits the spend. A failed judge
+never burns a credit; a failed spend never returns a score.
+Replay protection is three layers: a persistent store of used
+spend signatures (`data/used_spend_signatures.json`, survives
+restarts), an on-chain status check for already-confirmed
+signatures, and a balance check after the spend (it must drop by
+exactly 1). Concurrent evaluations for the same owner are
+serialised with a per-owner lock. The server never holds a
+user's key, and the program is not weakened.
+
+No credits on chain answers 402 with error `no_credits`, and
+the buyer falls back to `POST /evaluate` ($0.01 USDC).
+`buyer/evaluate.py` runs the whole flow: `python -m
+buyer.evaluate [--url http://127.0.0.1:8001] [--sample
+grounded|planted-hallucination]`. Seller tests: 10 passed
+(`tests/test_402.py` 3, `tests/test_credits.py` 7, including a
+replay test and a judge-failure-spends-nothing test).
+
+Proven live Tue 8 Dec 2026: buyer evaluated twice from credits,
+no USDC spent. Grounded sample scored 5/5/5, verdict ship, spend
+tx
+`38CaS9eUDmsVVKHQLB3dGGdQAKK3sndhTazj8WQFioKmNb3GpvU1oH11KsY5NYSp49mwNCVFtyqf1h8g2yZkR1s`
+(slot 530687809, program log "spent 1 credit ..., balance is now
+9"), credits 10 → 9, USDC untouched at 19.86. Planted
+hallucination scored 2/1/5, verdict review, spend tx
+`qUvyVFKc24uvk7Eq7HWBepKqyTro2RsREnzDa6ezn9WA62UwLtGT1K63hkwhHe3MDT21TKCCaxFrYncXSivg333`,
+credits 9 → 8. A replay of the same signed spend transaction was
+answered 409 `spend_tx_reused` and the balance stayed put, so one
+credit buys exactly one evaluation. A fresh wallet with no credits
+account gets 402 `no_credits` from the credits route, and the
+unpaid `/evaluate` still answers the x402 402 ($0.01). The x402
+path itself was re-proven the same morning: grounded sample 5/5/5,
+settlement tx
+`2NYkTx2JEBpikqQtJjLvcu3v3Zrv9VKNAxJA4GF9TCgSKtD48rDJE6YFwcTtsJw8fUrQjVhndmESV7qPwQQ6WSRU`,
+USDC 19.86 → 19.85.
 
 ## Notes a senior should know
 

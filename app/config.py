@@ -63,6 +63,25 @@ class Settings:
         self.gemini_model: str = os.environ.get(
             "GEMINI_MODEL", "gemini-3.5-flash-lite"
         )
+        # Week 2 Anchor program (deployed to devnet) and the paid
+        # top up route: $0.10 buys 10 credits, signed by the seller.
+        self.anchor_program_id: str = os.environ.get(
+            "ANCHOR_PROGRAM_ID",
+            "EMmpTo7dpwJ3Jpnqx9wwhT9WoQfgZy47hU19gv3q7rGF",
+        )
+        self.topup_price: str = os.environ.get("TOPUP_PRICE", "$0.10")
+        self.topup_credits: int = int(os.environ.get("TOPUP_CREDITS", "10"))
+        self.solana_rpc_url: str = os.environ.get(
+            "SOLANA_RPC_URL", "https://api.devnet.solana.com"
+        )
+        # Local keypair file for the seller (ADMIN) wallet. The seller
+        # signs top_up instructions with it. Never commit the file.
+        self.seller_keypair_path: str = os.environ.get(
+            "SELLER_KEYPAIR_PATH",
+            os.path.expanduser(
+                "~/workspace/solana-bootcamp/devnet-wallet.json"
+            ),
+        )
         self.gemini_endpoint: str = os.environ.get(
             "GEMINI_ENDPOINT",
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
