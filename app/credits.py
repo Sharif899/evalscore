@@ -55,11 +55,13 @@ Design (why this shape):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import base64
 import hashlib
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -119,18 +121,25 @@ class UsedSignatureStore:
 
     def _load(self) -> set[str]:
         if self._signatures is None:
-            self._signatures = set()
+            signatures: set[str] = set()
             if self.path.exists():
+                # Fail closed: a corrupt store must refuse the
+                # evaluation, never start empty and erase the
+                # replay history it exists to keep.
                 try:
                     stored = json.loads(self.path.read_text(encoding="utf-8"))
-                    if isinstance(stored, list):
-                        self._signatures = {str(item) for item in stored}
-                except (OSError, ValueError):
-                    logger.exception(
-                        "could not read used-signature store at %s; "
-                        "starting empty",
-                        self.path,
+                except (OSError, ValueError) as exc:
+                    raise OSError(
+                        f"used signature store at {self.path} is unreadable"
+                    ) from exc
+                if not isinstance(stored, list) or not all(
+                    isinstance(item, str) for item in stored
+                ):
+                    raise OSError(
+                        f"used signature store at {self.path} is malformed"
                     )
+                signatures = set(stored)
+            self._signatures = signatures
         return self._signatures
 
     def _reload(self) -> set[str]:
@@ -139,14 +148,29 @@ class UsedSignatureStore:
 
     def _write(self, signatures: set[str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(sorted(signatures), indent=2), encoding="utf-8"
-        )
+        tmp = self.path.with_suffix(f".json.tmp.{os.getpid()}")
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(sorted(signatures), indent=2))
+            handle.flush()
+            os.fsync(handle.fileno())
         tmp.replace(self.path)
+        dir_fd = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    @contextlib.contextmanager
+    def _locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(".lock")
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
 
     def contains(self, signature: str) -> bool:
-        return signature in self._load()
+        with self._locked():
+            return signature in self._reload()
 
     def reserve(self, signature: str) -> bool:
         """Atomically claim a spend signature before judging.
@@ -162,10 +186,7 @@ class UsedSignatureStore:
         fresh transaction for the retry. Returns False when the
         signature was already claimed.
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_suffix(".lock")
-        with lock_path.open("a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        with self._locked():
             signatures = self._reload()
             if signature in signatures:
                 return False
@@ -174,12 +195,15 @@ class UsedSignatureStore:
             return True
 
     def add(self, signature: str) -> None:
-        signatures = self._load()
-        if signature in signatures:
-            return
-        signatures.add(signature)
-        self._write(signatures)
-
+        # Same lock and reload as reserve: writing a stale cached
+        # set here once erased reservations made by another
+        # process, reopening replay for those signatures.
+        with self._locked():
+            signatures = self._reload()
+            if signature in signatures:
+                return
+            signatures.add(signature)
+            self._write(signatures)
 
 # Module-level store; tests replace this with a tmp-path instance.
 used_signatures = UsedSignatureStore(_STORE_PATH)
@@ -197,6 +221,32 @@ async def _owner_lock(owner: str) -> asyncio.Lock:
             lock = asyncio.Lock()
             _owner_locks[owner] = lock
         return lock
+
+
+@contextlib.asynccontextmanager
+async def _owner_file_lock(owner: str):
+    """Per owner flock, so the owner serialisation also holds
+    across seller processes sharing the data directory (for
+    example an old and a new process overlapping at restart).
+    The asyncio lock alone only serialises inside one process,
+    and two processes reading the same pre spend balance could
+    both land spends and then reject one as spend_failed after
+    its credit was already burned."""
+    digest = hashlib.sha256(owner.encode()).hexdigest()[:16]
+    lock_dir = used_signatures.path.parent
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = (lock_dir / f"owner-{digest}.lock").open("a+", encoding="utf-8")
+    try:
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+        lock_file.close()
 
 
 def verify_spend_tx(spend_tx_b64: str, owner_str: str) -> dict:
@@ -401,13 +451,20 @@ def verify_any_spend_tx(spend_tx_b64: str, owner_str: str) -> dict:
 
 async def _rpc(method: str, params: list) -> object:
     """One JSON-RPC call to the devnet RPC. Raises CreditError(502)."""
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        reply = await client.post(
-            settings.solana_rpc_url,
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        )
-        reply.raise_for_status()
-        result = reply.json()
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            reply = await client.post(
+                settings.solana_rpc_url,
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            )
+            reply.raise_for_status()
+            result = reply.json()
+    except CreditError:
+        raise
+    except Exception as exc:
+        raise CreditError(502, "rpc_error", f"{method} could not be reached") from exc
+    if not isinstance(result, dict) or "result" not in result:
+        raise CreditError(502, "rpc_error", f"{method} returned a malformed reply")
     if result.get("error"):
         raise CreditError(502, "rpc_error", f"{method} failed: {result['error']}")
     # Most Solana RPC methods wrap their answer in result.value
@@ -418,14 +475,14 @@ async def _rpc(method: str, params: list) -> object:
         return outcome["value"]
     return outcome
 
-
 async def signature_status(signature: str) -> dict | None:
     """On-chain status of a signature, or None if unknown."""
     value = await _rpc(
         "getSignatureStatuses",
         [[signature], {"searchTransactionHistory": False}],
     )
-    assert isinstance(value, list)
+    if not isinstance(value, list) or not value:
+        raise CreditError(502, "rpc_error", "getSignatureStatuses returned no status")
     return value[0]  # type: ignore[no-any-return]
 
 
@@ -608,7 +665,7 @@ async def evaluate_with_credits(
     CreditError with the HTTP status to answer with.
     """
     lock = await _owner_lock(owner_str)
-    async with lock:
+    async with lock, _owner_file_lock(owner_str):
         verified = verify_any_spend_tx(spend_tx_b64, owner_str)
         signature = verified["signature"]
         kind = verified["kind"]

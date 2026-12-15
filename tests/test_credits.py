@@ -234,3 +234,86 @@ def test_judge_failure_spends_nothing(monkeypatch, tmp_store, no_chain):
     assert reply.status_code == 502
     assert reply.json()["error"] == "judge_unavailable"
     assert calls["submits"] == 0
+
+
+def test_corrupt_signature_store_fails_closed(tmp_path):
+    """A corrupt store must refuse, never erase replay history."""
+    path = tmp_path / "used.json"
+    path.write_text("{corrupt", encoding="utf-8")
+    store = credits.UsedSignatureStore(path)
+    with pytest.raises(OSError):
+        store.reserve("sigA")
+    assert path.read_text(encoding="utf-8") == "{corrupt"
+
+
+def test_non_list_signature_store_fails_closed(tmp_path):
+    path = tmp_path / "used.json"
+    path.write_text('{"sigA": true}', encoding="utf-8")
+    store = credits.UsedSignatureStore(path)
+    with pytest.raises(OSError):
+        store.reserve("sigA")
+
+
+def test_add_does_not_erase_reservation_from_other_instance(tmp_path):
+    """add() must reload under the lock, not write a stale cache."""
+    path = tmp_path / "used.json"
+    path.write_text('["sigA"]', encoding="utf-8")
+    stale = credits.UsedSignatureStore(path)
+    other = credits.UsedSignatureStore(path)
+    assert stale.contains("sigA")  # populate the stale cache
+    assert other.reserve("sigB") is True
+    stale.add("sigC")
+    fresh = credits.UsedSignatureStore(path)
+    assert fresh.contains("sigA")
+    assert fresh.contains("sigB")
+    assert fresh.contains("sigC")
+
+
+def test_owner_file_lock_blocks_second_holder(tmp_path, monkeypatch):
+    """The per owner lock must hold across processes, via flock."""
+    import asyncio
+
+    monkeypatch.setattr(
+        credits,
+        "used_signatures",
+        credits.UsedSignatureStore(tmp_path / "used.json"),
+    )
+
+    async def scenario():
+        async with credits._owner_file_lock("owner1"):
+            task = asyncio.create_task(_acquire_owner_lock("owner1"))
+            await asyncio.sleep(0.3)
+            assert not task.done()
+        await asyncio.wait_for(task, timeout=2)
+
+    async def _acquire_owner_lock(owner):
+        async with credits._owner_file_lock(owner):
+            return True
+
+    asyncio.run(scenario())
+
+
+def test_rpc_transport_error_is_502_not_crash(monkeypatch):
+    """RPC network failures answer CreditError 502, never a 500."""
+    import asyncio
+
+    import httpx
+
+    class _BrokenClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("rpc down")
+
+    monkeypatch.setattr(credits.httpx, "AsyncClient", _BrokenClient)
+    with pytest.raises(credits.CreditError) as caught:
+        asyncio.run(credits._rpc("getSignatureStatuses", [["sig"]]))
+    assert caught.value.status == 502
+    assert caught.value.code == "rpc_error"
