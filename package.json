@@ -1,0 +1,1 @@
+{"dependencies":{"@solana/kit":"^8.6.0"},"description":"Week 3 payment verification with Solana Kit. The seller itself is Python; see README.","name":"evalscore","private":true,"scripts":{"test:verify":"node --test scripts/verify.test.ts","verify":"node scripts/verify.ts"},"type":"module"}
