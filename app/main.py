@@ -154,15 +154,18 @@ async def evaluate_with_credits_endpoint(
 ) -> EvaluateResponse | JSONResponse:
     """Score one LLM response, paid with 1 prepaid on-chain credit.
 
+    Two instruments are accepted: a Week 2 credits PDA spend, or
+    a 1.00 EVALC Token 2022 TransferCheckedWithFee to the seller
+    (seller receives 0.99, 0.01 withheld as the transfer fee).
     This route is deliberately NOT in the x402 ROUTES above: the
     x402 middleware answers 402 to any request without a USDC
     payment header before the handler runs, so a credits request
-    could never reach it there. The buyer sends a signed spend
-    transaction for their own credits PDA; the server verifies it,
-    judges, then submits it. No credits on chain answers 402 with
-    error "no_credits", and the buyer falls back to POST /evaluate
-    ($0.01 in devnet USDC). A failed judge or a failed spend
-    answers 502 and returns no score.
+    could never reach it there. The buyer signs the spend
+    transaction; the server verifies it, judges, then submits
+    it. No balance on chain answers 402 with error "no_credits",
+    and the buyer falls back to POST /evaluate ($0.01 in devnet
+    USDC). A failed judge or a failed spend answers 502 and
+    returns no score; a replayed spend answers 409.
     """
     try:
         result = await evaluate_with_credits(

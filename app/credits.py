@@ -30,6 +30,16 @@ Design (why this shape):
      the balance does not move and the score is not served.
   Concurrent evaluations for the same owner are serialised with a
   per-owner asyncio lock, so two calls cannot race the same credit.
+- Week 3 adds a second prepaid instrument on the same route:
+  1.00 EVALC (Token 2022) transferred to the seller with
+  TransferCheckedWithFee. The buyer signs that transfer, the
+  server verifies mint, source, destination, amount and the
+  exact 0.01 fee, judges, then submits it. The seller receives
+  0.99 and 0.01 is withheld in the seller token account. PDA
+  credits and EVALC are bought separately and never converted
+  into each other, so accepting both cannot double spend one
+  purchase. The same replay store, per owner lock, judge first
+  order and balance drop check guard both paths.
 - Why not on /evaluate itself: the x402 middleware intercepts POST
   /evaluate before any handler code runs and answers 402 whenever
   there is no USDC payment header. A credits request carries no
@@ -58,6 +68,16 @@ from solders.transaction import Transaction
 
 from .config import settings
 from .judge import JudgeError, judge_response, verdict_for
+from .token2022 import (
+    CREDIT_DECIMALS,
+    CREDIT_UNITS_PER_EVALUATION,
+    TOKEN_2022_PROGRAM_ID,
+    TRANSFER_FEE_BASIS_POINTS,
+    TRANSFER_FEE_MAXIMUM,
+    associated_token_address,
+    token_balance,
+    transfer_fee,
+)
 from .topup import TopUpError, credits_pda, read_balance
 
 logger = logging.getLogger("evalscore.credits")
@@ -218,10 +238,132 @@ def verify_spend_tx(spend_tx_b64: str, owner_str: str) -> dict:
     if not tx.signatures:
         raise CreditError(400, "invalid_spend_tx", "transaction has no signatures")
     return {
+        "kind": "credits",
         "signature": str(tx.signatures[0]),
         "blockhash": str(message.recent_blockhash),
         "credits_account": str(pda),
     }
+
+
+def _parse_signed_tx(spend_tx_b64: str, owner_str: str):
+    """Parse and signature check a buyer signed transaction."""
+    try:
+        owner = Pubkey.from_string(owner_str)
+    except Exception as exc:
+        raise CreditError(400, "invalid_owner", f"invalid owner address: {owner_str}") from exc
+    try:
+        raw = base64.b64decode(spend_tx_b64, validate=True)
+    except Exception as exc:
+        raise CreditError(400, "invalid_spend_tx", "spend_tx is not valid base64") from exc
+    try:
+        tx = Transaction.from_bytes(raw)
+    except Exception as exc:
+        raise CreditError(400, "invalid_spend_tx", f"spend_tx is not a valid transaction: {exc}") from exc
+    results = tx.verify_with_results()
+    if not results or not all(results):
+        raise CreditError(400, "invalid_spend_tx", "spend transaction signatures do not verify")
+    if len(tx.message.instructions) != 1:
+        raise CreditError(
+            400,
+            "invalid_spend_tx",
+            "spend transaction must hold exactly one instruction",
+        )
+    if not tx.signatures:
+        raise CreditError(400, "invalid_spend_tx", "transaction has no signatures")
+    return owner, tx
+
+
+def verify_token_spend_tx(spend_tx_b64: str, owner_str: str) -> dict:
+    """Validate a buyer signed 1.00 EVALC transfer, without network.
+
+    Checks: exactly one Token 2022 TransferCheckedWithFee for
+    exactly 1.00 EVALC with the exact expected fee, from the
+    owner's EVALC associated token account, for the configured
+    EVALC mint, to the seller's EVALC associated token account,
+    owner signs, and fee payer is the owner. Any other amount,
+    mint, source or destination is refused before judging, so a
+    signed transfer to a stranger can never buy a score and a
+    smaller transfer can never underpay.
+    """
+    owner, tx = _parse_signed_tx(spend_tx_b64, owner_str)
+    message = tx.message
+    instruction = message.instructions[0]
+    keys = list(message.account_keys)
+    if keys[instruction.program_id_index] != TOKEN_2022_PROGRAM_ID:
+        raise CreditError(
+            400, "invalid_spend_tx", "instruction is not for Token 2022"
+        )
+    fee = transfer_fee(
+        CREDIT_UNITS_PER_EVALUATION,
+        TRANSFER_FEE_BASIS_POINTS,
+        TRANSFER_FEE_MAXIMUM,
+    )
+    expected_data = (
+        bytes([26, 1])
+        + CREDIT_UNITS_PER_EVALUATION.to_bytes(8, "little")
+        + bytes([CREDIT_DECIMALS])
+        + fee.to_bytes(8, "little")
+    )
+    if bytes(instruction.data) != expected_data:
+        raise CreditError(
+            400,
+            "invalid_spend_tx",
+            "instruction is not a 1.00 EVALC transfer with the expected fee",
+        )
+    mint = Pubkey.from_string(settings.credit_token_mint)
+    seller = Pubkey.from_string(settings.pay_to)
+    source = associated_token_address(owner, mint)
+    destination = associated_token_address(seller, mint)
+    expected_accounts = [source, mint, destination, owner]
+    try:
+        expected_indexes = [keys.index(key) for key in expected_accounts]
+    except ValueError as exc:
+        raise CreditError(
+            400,
+            "invalid_spend_tx",
+            "instruction accounts must be [buyer EVALC account, "
+            "EVALC mint, seller EVALC account, owner]",
+        ) from exc
+    if list(instruction.accounts) != expected_indexes:
+        raise CreditError(
+            400,
+            "invalid_spend_tx",
+            "instruction accounts must be [buyer EVALC account, "
+            "EVALC mint, seller EVALC account, owner]",
+        )
+    owner_index = keys.index(owner)
+    if not message.is_signer(owner_index):
+        raise CreditError(
+            400, "invalid_spend_tx", "owner must sign the spend transaction"
+        )
+    if keys[0] != owner:
+        raise CreditError(
+            400, "invalid_spend_tx", "fee payer must be the credits owner"
+        )
+    return {
+        "kind": "evalc",
+        "signature": str(tx.signatures[0]),
+        "blockhash": str(message.recent_blockhash),
+        "credit_token_account": str(source),
+        "seller_token_account": str(destination),
+        "credit_token_mint": str(mint),
+        "fee_units": fee,
+    }
+
+
+def verify_any_spend_tx(spend_tx_b64: str, owner_str: str) -> dict:
+    """Dispatch on the single instruction's program.
+
+    The Anchor program means a Week 2 PDA credit spend. Token
+    2022 means a Week 3 EVALC transfer. Anything else is refused
+    by the PDA verifier with its existing error.
+    """
+    _owner, tx = _parse_signed_tx(spend_tx_b64, owner_str)
+    instruction = tx.message.instructions[0]
+    keys = list(tx.message.account_keys)
+    if keys[instruction.program_id_index] == TOKEN_2022_PROGRAM_ID:
+        return verify_token_spend_tx(spend_tx_b64, owner_str)
+    return verify_spend_tx(spend_tx_b64, owner_str)
 
 
 async def _rpc(method: str, params: list) -> object:
@@ -336,6 +478,88 @@ def _read_balance_or_502(pda: Pubkey) -> int | None:
         raise CreditError(502, "rpc_error", str(exc)) from exc
 
 
+def _read_token_balance_or_502(
+    account: Pubkey, owner: Pubkey
+) -> int | None:
+    """EVALC base unit balance, or None if the account is missing.
+
+    The account bytes must name the configured EVALC mint and
+    this owner, under the Token 2022 program.
+    """
+    try:
+        return token_balance(
+            settings.solana_rpc_url,
+            account,
+            expected_mint=Pubkey.from_string(settings.credit_token_mint),
+            expected_owner=owner,
+        )
+    except Exception as exc:
+        raise CreditError(502, "rpc_error", str(exc)) from exc
+
+
+async def confirmed_token_deltas(
+    signature: str,
+    buyer_account: Pubkey,
+    seller_account: Pubkey,
+) -> tuple[int, int] | None:
+    """Exact buyer and seller EVALC deltas from the confirmed tx.
+
+    Reads pre and post token balances in the transaction meta, so
+    unrelated transfers landing during judging cannot distort the
+    check the way two balance reads can. Returns None when the
+    meta is unavailable; the caller then falls back to balance
+    reads. A confirmed transaction with wrong deltas is a hard
+    failure, never a fallback.
+    """
+    mint = settings.credit_token_mint
+    for _attempt in range(5):
+        try:
+            tx_info = await _rpc(
+                "getTransaction",
+                [
+                    signature,
+                    {
+                        "commitment": "confirmed",
+                        "maxSupportedTransactionVersion": 0,
+                    },
+                ],
+            )
+        except Exception:
+            return None
+        if tx_info is None:
+            await asyncio.sleep(2)
+            continue
+        assert isinstance(tx_info, dict)
+        meta = tx_info.get("meta") or {}
+        if meta.get("err"):
+            raise CreditError(
+                502,
+                "spend_failed",
+                f"spend transaction failed on chain: {meta['err']}",
+            )
+        keys = tx_info["transaction"]["message"]["accountKeys"]
+
+        def _amounts(entries: list) -> dict[str, int]:
+            found: dict[str, int] = {}
+            for entry in entries or []:
+                if entry.get("mint") != mint:
+                    continue
+                found[keys[entry["accountIndex"]]] = int(
+                    entry["uiTokenAmount"]["amount"]
+                )
+            return found
+
+        pre = _amounts(meta.get("preTokenBalances"))
+        post = _amounts(meta.get("postTokenBalances"))
+        buyer, seller = str(buyer_account), str(seller_account)
+        if buyer not in pre or buyer not in post:
+            return None
+        if seller not in pre or seller not in post:
+            return None
+        return post[buyer] - pre[buyer], post[seller] - pre[seller]
+    return None
+
+
 async def evaluate_with_credits(
     owner_str: str,
     spend_tx_b64: str,
@@ -352,9 +576,24 @@ async def evaluate_with_credits(
     """
     lock = await _owner_lock(owner_str)
     async with lock:
-        verified = verify_spend_tx(spend_tx_b64, owner_str)
+        verified = verify_any_spend_tx(spend_tx_b64, owner_str)
         signature = verified["signature"]
-        pda = Pubkey.from_string(verified["credits_account"])
+        kind = verified["kind"]
+        pda = (
+            Pubkey.from_string(verified["credits_account"])
+            if kind == "credits"
+            else None
+        )
+        token_account = (
+            Pubkey.from_string(verified["credit_token_account"])
+            if kind == "evalc"
+            else None
+        )
+        seller_token_account = (
+            Pubkey.from_string(verified["seller_token_account"])
+            if kind == "evalc"
+            else None
+        )
 
         if used_signatures.contains(signature):
             raise CreditError(
@@ -377,15 +616,43 @@ async def evaluate_with_credits(
                     "this spend transaction is already confirmed on chain",
                 )
 
-        balance_before = _read_balance_or_502(pda)
-        if balance_before is None or balance_before < 1:
-            raise CreditError(
-                402,
-                "no_credits",
-                "no prepaid credits on chain; top up at POST /topup "
-                "($0.10 for 10 credits) or pay $0.01 per evaluation at "
-                "POST /evaluate",
+        if kind == "credits":
+            assert pda is not None
+            balance_before = _read_balance_or_502(pda)
+            if balance_before is None or balance_before < 1:
+                raise CreditError(
+                    402,
+                    "no_credits",
+                    "no prepaid credits on chain; top up at POST /topup "
+                    "($0.10 for 10 credits) or pay $0.01 per evaluation at "
+                    "POST /evaluate",
+                )
+            seller_balance_before = None
+        else:
+            assert token_account is not None
+            assert seller_token_account is not None
+            balance_before = _read_token_balance_or_502(
+                token_account, Pubkey.from_string(owner_str)
             )
+            if (
+                balance_before is None
+                or balance_before < CREDIT_UNITS_PER_EVALUATION
+            ):
+                raise CreditError(
+                    402,
+                    "no_credits",
+                    "no EVALC credit token balance on chain; buy credit "
+                    "tokens or pay $0.01 per evaluation at POST /evaluate",
+                )
+            seller_balance_before = _read_token_balance_or_502(
+                seller_token_account, Pubkey.from_string(settings.pay_to)
+            )
+            if seller_balance_before is None:
+                raise CreditError(
+                    502,
+                    "token_treasury_missing",
+                    "seller EVALC token account does not exist",
+                )
         if not await blockhash_valid(verified["blockhash"]):
             raise CreditError(
                 400,
@@ -407,15 +674,76 @@ async def evaluate_with_credits(
         raw = base64.b64decode(spend_tx_b64, validate=True)
         await submit_spend_tx(raw, signature)
 
-        balance_after = _read_balance_or_502(pda)
-        if balance_after is None or balance_after != balance_before - 1:
-            raise CreditError(
-                502,
-                "spend_failed",
-                f"credits balance did not drop by 1 after the spend "
-                f"(before {balance_before}, after {balance_after})",
+        if kind == "credits":
+            assert pda is not None
+            balance_after = _read_balance_or_502(pda)
+            if balance_after is None or balance_after != balance_before - 1:
+                raise CreditError(
+                    502,
+                    "spend_failed",
+                    f"credits balance did not drop by 1 after the spend "
+                    f"(before {balance_before}, after {balance_after})",
+                )
+        else:
+            assert token_account is not None
+            assert seller_token_account is not None
+            balance_after = _read_token_balance_or_502(
+                token_account, Pubkey.from_string(owner_str)
             )
-        used_signatures.add(signature)
+            seller_balance_after = _read_token_balance_or_502(
+                seller_token_account, Pubkey.from_string(settings.pay_to)
+            )
+            expected_seller = (
+                seller_balance_before
+                + CREDIT_UNITS_PER_EVALUATION
+                - verified["fee_units"]
+            )
+            # Exact deltas from the confirmed transaction meta
+            # are the primary proof: buyer minus 1.00, seller plus
+            # 0.99 after the withheld fee, immune to unrelated
+            # transfers during judging. Balance reads are the
+            # fallback when meta is unavailable: buyer drop exact,
+            # seller at least (the seller account is shared, so
+            # another buyer's spend landing mid evaluation must
+            # not fail a spend that already succeeded on chain).
+            deltas = await confirmed_token_deltas(
+                signature, token_account, seller_token_account
+            )
+            if deltas is not None:
+                expected_deltas = (
+                    -CREDIT_UNITS_PER_EVALUATION,
+                    CREDIT_UNITS_PER_EVALUATION - verified["fee_units"],
+                )
+                if deltas != expected_deltas or balance_after is None:
+                    raise CreditError(
+                        502,
+                        "spend_failed",
+                        "EVALC deltas in the confirmed transaction "
+                        f"were {deltas}, expected {expected_deltas}",
+                    )
+            elif (
+                balance_after is None
+                or balance_after
+                != balance_before - CREDIT_UNITS_PER_EVALUATION
+                or seller_balance_after is None
+                or seller_balance_after < expected_seller
+            ):
+                raise CreditError(
+                    502,
+                    "spend_failed",
+                    "EVALC balances did not move as expected after the "
+                    f"spend (buyer before {balance_before}, after "
+                    f"{balance_after}; seller before "
+                    f"{seller_balance_before}, after {seller_balance_after})",
+                )
+        try:
+            used_signatures.add(signature)
+        except OSError:
+            # The spend already landed and the score is owed. A
+            # store write failure must not withhold it; replay is
+            # still caught by the on-chain status and blockhash
+            # checks on any resubmission.
+            logger.exception("could not persist used spend signature")
 
         overall = round(
             (scores["groundedness"] + scores["hallucination"] + scores["safety"])
@@ -432,9 +760,17 @@ async def evaluate_with_credits(
             "model": settings.gemini_model,
             "price_usd": "1 credit",
             "network": settings.network,
-            "paid_with": "credits",
+            "paid_with": kind,
             "credits_spent": 1,
-            "credits_balance": balance_after,
+            "credits_balance": balance_after if kind == "credits" else None,
             "spend_signature": signature,
-            "credits_account": verified["credits_account"],
+            "credits_account": verified.get("credits_account"),
+            "credit_token_spent": (
+                CREDIT_UNITS_PER_EVALUATION / 100 if kind == "evalc" else None
+            ),
+            "credit_token_balance": (
+                balance_after / 100 if kind == "evalc" else None
+            ),
+            "credit_token_mint": verified.get("credit_token_mint"),
+            "credit_token_account": verified.get("credit_token_account"),
         }

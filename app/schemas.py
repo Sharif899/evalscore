@@ -43,7 +43,7 @@ class EvaluateResponse(BaseModel):
     # POST /evaluate/credits. The credits fields are only set there.
     paid_with: str = Field(
         default="usdc",
-        description="'usdc' or 'credits'.",
+        description="'usdc', 'credits' or 'evalc'.",
     )
     credits_spent: int | None = Field(
         default=None, description="Credits spent, credits path only."
@@ -60,14 +60,33 @@ class EvaluateResponse(BaseModel):
         default=None,
         description="PDA holding this user's credits, credits path only.",
     )
+    # EVALC token path fields, set only when paid_with is "evalc".
+    # One evaluation costs 1.00 EVALC; the 1 percent transfer fee
+    # withholds 0.01, so the seller receives 0.99.
+    credit_token_spent: float | None = Field(
+        default=None, description="EVALC spent, token path only."
+    )
+    credit_token_balance: float | None = Field(
+        default=None,
+        description="EVALC left after this evaluation, token path only.",
+    )
+    credit_token_mint: str | None = Field(
+        default=None, description="EVALC mint, token path only."
+    )
+    credit_token_account: str | None = Field(
+        default=None,
+        description="Buyer's EVALC token account, token path only.",
+    )
 
 
 class EvaluateWithCreditsRequest(BaseModel):
     """One LLM response to score, paid with 1 prepaid credit.
 
-    The buyer signs a spend transaction for their own credits PDA
-    and sends it with the request. The server verifies it, judges,
-    then submits it. The server never holds the buyer's key.
+    The buyer signs a spend transaction and sends it with the
+    request: either one Week 2 credits PDA spend, or one
+    TransferCheckedWithFee of 1.00 EVALC to the seller. The
+    server verifies it, judges, then submits it. The server
+    never holds the buyer's key.
     """
 
     response: str = Field(
@@ -95,9 +114,14 @@ class EvaluateWithCreditsRequest(BaseModel):
     spend_tx: str = Field(
         ...,
         min_length=1,
+        # A legacy Solana transaction is at most 1232 bytes, so
+        # its base64 form fits in about 1644 characters. Cap the
+        # field so an oversized body is refused before decoding.
+        max_length=2048,
         description=(
             "Base64 signed legacy transaction holding exactly one "
-            "spend instruction for the owner's credits PDA."
+            "instruction: a credits PDA spend, or a 1.00 EVALC "
+            "TransferCheckedWithFee to the seller."
         ),
     )
 

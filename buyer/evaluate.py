@@ -21,6 +21,12 @@ buyer's key. The buyer also pays the spend transaction fee
 Usage:
     python -m buyer.evaluate [--url http://127.0.0.1:8001] [--keypair PATH]
     python -m buyer.evaluate --sample planted-hallucination
+    python -m buyer.evaluate --pay-with evalc --sample grounded
+
+With --pay-with evalc the buyer signs a 1.00 EVALC
+TransferCheckedWithFee to the seller instead of a PDA spend.
+The server verifies it, judges, then submits it. The seller
+receives 0.99 and 0.01 is withheld as the transfer fee.
 """
 
 from __future__ import annotations
@@ -48,6 +54,8 @@ from x402.mechanisms.svm.signers import KeypairSigner
 DEVNET_RPC = "https://api.devnet.solana.com"
 DEVNET_USDC_MINT = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
 PROGRAM_ID = "EMmpTo7dpwJ3Jpnqx9wwhT9WoQfgZy47hU19gv3q7rGF"
+SELLER = "CYrGRQCZZ7HQcq8ioXewD3fXSDRQvoejAiJ7oVEB2jTN"
+EVALC_MINT = "FbakDJikCet3bqqZzrAhkhbM1Z6qnxJtaver5eTTH5pZ"
 # Anchor discriminator for `spend`: first 8 bytes of
 # sha256("global:spend"). Matches the deployed IDL.
 SPEND_DISCRIMINATOR = hashlib.sha256(b"global:spend").digest()[:8]
@@ -180,6 +188,56 @@ async def build_spend_tx(keypair: Keypair, pda: Pubkey) -> str:
     return base64.b64encode(bytes(tx)).decode()
 
 
+async def evalc_balance(owner: Pubkey) -> int | None:
+    """EVALC base unit balance of the owner's token account."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from app.token2022 import associated_token_address, token_balance
+
+    ata = associated_token_address(owner, Pubkey.from_string(EVALC_MINT))
+    return token_balance(DEVNET_RPC, ata)
+
+
+async def build_evalc_tx(keypair: Keypair) -> str:
+    """A signed 1.00 EVALC transfer to the seller, base64 encoded.
+
+    Exactly one TransferCheckedWithFee instruction, fee 0.01
+    stated in the instruction, fee payer is the buyer. This is
+    the transaction POST /evaluate/credits verifies and submits
+    after judging.
+    """
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from app.token2022 import (
+        associated_token_address,
+        transfer_checked_with_fee_ix,
+    )
+
+    mint = Pubkey.from_string(EVALC_MINT)
+    instruction = transfer_checked_with_fee_ix(
+        associated_token_address(keypair.pubkey(), mint),
+        mint,
+        associated_token_address(Pubkey.from_string(SELLER), mint),
+        keypair.pubkey(),
+        100,
+        2,
+        1,
+    )
+    blockhash = await rpc("getLatestBlockhash", [{"commitment": "confirmed"}])
+    assert isinstance(blockhash, dict)
+    tx = Transaction.new_signed_with_payer(
+        [instruction],
+        keypair.pubkey(),
+        [keypair],
+        Hash.from_string(blockhash["blockhash"]),
+    )
+    return base64.b64encode(bytes(tx)).decode()
+
+
 async def evaluate_with_usdc(
     url: str, keypair: Keypair, sample: dict
 ) -> dict:
@@ -220,6 +278,12 @@ async def main() -> int:
         ),
     )
     parser.add_argument(
+        "--pay-with",
+        choices=["credits", "evalc"],
+        default="credits",
+        help="prepaid instrument: PDA credits (default) or EVALC token",
+    )
+    parser.add_argument(
         "--sample",
         default=None,
         help="Run only this sample by name (grounded, planted-hallucination).",
@@ -247,8 +311,20 @@ async def main() -> int:
     for sample in samples:
         print(f"\n--- {sample['name']} ---")
         used_credits = False
-        if before_credits is not None and before_credits >= 1:
-            spend_tx = await build_spend_tx(keypair, pda)
+        before_evalc = await evalc_balance(keypair.pubkey())
+        can_pay = (
+            before_evalc is not None and before_evalc >= 100
+            if args.pay_with == "evalc"
+            else before_credits is not None and before_credits >= 1
+        )
+        if args.pay_with == "evalc":
+            print(f"buyer EVALC before: {(before_evalc or 0) / 100:.2f}")
+        if can_pay:
+            spend_tx = (
+                await build_evalc_tx(keypair)
+                if args.pay_with == "evalc"
+                else await build_spend_tx(keypair, pda)
+            )
             async with httpx.AsyncClient(timeout=120.0) as http:
                 reply = await http.post(
                     f"{args.url}/evaluate/credits",
@@ -280,6 +356,9 @@ async def main() -> int:
                 return 1
         # Re-read the balance so the next sample sees the new state.
         before_credits = await credits_balance(pda)
+        if args.pay_with == "evalc":
+            after_evalc = await evalc_balance(keypair.pubkey())
+            print(f"buyer EVALC after: {(after_evalc or 0) / 100:.2f}")
 
     after_usdc = await usdc_balance(buyer)
     after_credits = await credits_balance(pda)

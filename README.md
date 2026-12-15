@@ -18,16 +18,25 @@ evalscore/
     schemas.py   Request/response models
     config.py    Env settings + the egress-proxy workaround (see below)
     topup.py     On-chain top_up call: seller signs, sends, confirms, reads balance
-    credits.py   Credits spend flow: verify buyer-signed spend, judge, submit, replay guards
+    credits.py   Credits spend flow: verify buyer-signed PDA spend or 1.00 EVALC transfer, judge, submit, replay guards
+    token2022.py Week 3 Token 2022 helpers: extension decode, fee maths, instruction builders
   buyer/
     buy.py       Buyer script: pays automatically, prints score + settlement
     topup.py     Top-up buyer: pays $0.10, prints credits before/after + settlement
-    evaluate.py  Credit buyer: evaluates from credits, falls back to $0.01 USDC
+    evaluate.py  Credit buyer: evaluates from PDA credits or EVALC (--pay-with evalc), falls back to $0.01 USDC
+    buy_credits.py  Week 3 buyer: buy PDA credits through the program buy_credits CPI
+    buy_credit_tokens.py  Week 3 buyer: pay USDC, receive EVALC, one atomic transaction
+    transfer_credit_tokens.py  Week 3 transfer proof with fee withheld
   scripts/
     create_seller_ata.py   One-time setup: create the seller's USDC ATA
+    verify.ts    Week 3 Exercise 1: verify a USDC payment with Solana Kit (9 tests in verify.test.ts)
+    week3_create_credit_token.py  One-time EVALC mint creation, idempotent
+    week3_balances.py  Mint extension decode plus buyer and seller balances
   tests/
     test_402.py  Unpaid-path regression tests (3 passed)
     test_credits.py  Credits-path tests: 402 no credits, replay 409, judge failure spends nothing (7 passed)
+    test_token2022.py  Token 2022 decode, fee and instruction tests (6 passed)
+    test_evalc_spend.py  EVALC spend tests: happy path, replay, wrong amount, fee, mint, destination, meta deltas (12 passed)
 ```
 
 ## Run the seller
@@ -291,8 +300,8 @@ Proven live Tue 15 Dec 2026, all devnet:
 Tests: Anchor LiteSVM 11 passed (6 Week 2 credits, 5 Week 3
 mint: happy path plus stranger cannot mint, zero and over cap
 amounts fail, destination owner mismatch fails, mint not
-controlled by the PDA fails). Python seller suite 16 passed
-(10 existing, 6 new Token 2022: raw TLV decode against the
+controlled by the PDA fails). Python seller suite at that
+stage 16 passed (10 existing, 6 new Token 2022: raw TLV decode against the
 layout verified on a real devnet mint, fee rounding and cap,
 PDA pinning, instruction encodings). Second tool review:
 Gemini and Groq reviewed the new program and client code. Groq
@@ -313,8 +322,109 @@ Run it:
 .venv/bin/python scripts/week3_balances.py             # balances + decode
 ```
 
-Honest limits: the credit token is not yet accepted by
-`POST /evaluate/credits`, which still spends the Week 2 PDA
-balance; wiring token spend into the seller is the natural next
-layer. Withheld fees are collectable only by the seller wallet
-as withdraw withheld authority. Devnet only, never mainnet.
+## Week 3 Deck 03 completion (Tue 15 Dec 2026 recheck)
+
+Deck 03 rendered on the recheck and its exact done when list
+was compared with the build above. Three items were missing
+or weaker than the deck and were fixed the same morning.
+EVALC spending, the known gap from the first Week 3 report,
+was fixed with them.
+
+**Exercise 1, verify a payment properly: `scripts/verify.ts`.**
+Solana Kit `getTransaction` (jsonParsed, confirmed,
+maxSupportedTransactionVersion 1; the deck example uses 0, but
+x402 facilitator settlements are version 1, so 0 cannot read
+the product's own payments). It checks meta.err is null, the
+mint is devnet USDC, the recipient is the seller by token
+account owner or address, the received amount from pre and
+post token balances is at least the expected amount, and the
+signature is not in the seen set. Nine offline tests cover
+accept, overpayment, wrong mint, wrong recipient, sender
+named as recipient, underpayment, failed transaction, replay
+and missing transaction. Live proof against the real $0.01
+x402 settlement
+`2NYkTx2JEBpikqQtJjLvcu3v3Zrv9VKNAxJA4GF9TCgSKtD48rDJE6YFwcTtsJw8fUrQjVhndmESV7qPwQQ6WSRU`
+(https://explorer.solana.com/tx/2NYkTx2JEBpikqQtJjLvcu3v3Zrv9VKNAxJA4GF9TCgSKtD48rDJE6YFwcTtsJw8fUrQjVhndmESV7qPwQQ6WSRU?cluster=devnet):
+accepted at 10,000 base units received, and rejected live as
+wrong_recipient, wrong_mint, underpayment and replay when
+each expectation was changed. Run it:
+`node scripts/verify.ts <signature> [--amount 10000] [--seen-file data/verified_payments.json]`
+after `npm install`. Tests: `node --test scripts/verify.test.ts`.
+
+**Exercise 2, buy_credits CPI.** The Anchor program gained
+`buy_credits(amount)`: buyer signs, mint pinned to devnet
+USDC, source account owner must be the buyer, treasury owner
+must be ADMIN, price by checked multiplication at 10,000 base
+units per credit, cap 1,000 per call, CPI `TransferChecked`
+moves the USDC, then credits are added to the buyer's PDA in
+the same transaction. Upgraded on devnet in slot 533235034.
+Seven new LiteSVM attack and happy path tests (Anchor 18
+total): wrong mint, wrong treasury, wrong source authority,
+zero, over cap and overflow amounts, replay with no double
+credit or charge, insufficient USDC, and buy 10 then 5 moving
+USDC and credits exactly. Live proof: buyer
+`7BwN4styqm4WZCqmps4UaVPGxqeEpFjCYHyfU9acJxVm` to treasury
+`CYrGRQCZZ7HQcq8ioXewD3fXSDRQvoejAiJ7oVEB2jTN`, $0.10, buyer
+USDC 19.74 to 19.64, treasury 0.26 to 0.36, credits 7 to 17,
+tx `3NDhGd4vQfzU7fdHg9jKBUSf51P98cbNFEy9tToGqxf5o5sXAuX3nSJWzPXhytsuuNkckhE5HYy54cWq5WyDG149`
+(https://explorer.solana.com/tx/3NDhGd4vQfzU7fdHg9jKBUSf51P98cbNFEy9tToGqxf5o5sXAuX3nSJWzPXhytsuuNkckhE5HYy54cWq5WyDG149?cluster=devnet),
+also accepted by verify.ts at 100,000 base units. Buyer:
+`.venv/bin/python -m buyer.buy_credits --credits 10`. The
+seller does not sign.
+
+**Exercise 3, token of your own.** Already done above and
+unchanged: EVALC mint
+`FbakDJikCet3bqqZzrAhkhbM1Z6qnxJtaver5eTTH5pZ`
+(https://explorer.solana.com/address/FbakDJikCet3bqqZzrAhkhbM1Z6qnxJtaver5eTTH5pZ?cluster=devnet),
+purpose prepaid evaluation credit, extensions transfer fee
+(100 basis points, maximum 1.00), metadata pointer and token
+metadata (name evalscore credit, symbol EVALC, uri this repo),
+decimals 2, supply 11.00 after the first buys. Mint authority
+decision: program PDA
+`5mBDLB87oZRjkeDXxDWStJE33MvcLA193dGySydzcaJv`, so minting
+follows program rules and no wallet can mint by hand. Freeze
+authority: none, deliberately, so no wallet can freeze a
+buyer's credits. Transfer fee and metadata update authorities
+stay with the seller wallet, documented above as the one
+governance trust point.
+
+**EVALC is now accepted by `POST /evaluate/credits`.** The
+buyer signs one `TransferCheckedWithFee` of exactly 1.00
+EVALC from their token account to the seller's, fee 0.01
+stated in the instruction. The server verifies program, mint,
+source, destination, amount, fee, signer and fee payer,
+checks the balance (account bytes must name the EVALC mint and
+the owner, under Token 2022), judges first, then submits, then
+verifies exact deltas in the confirmed transaction meta: buyer
+minus 1.00, seller plus 0.99, the 0.01 fee withheld in the
+seller token account. Balance reads are only the fallback when
+meta is unavailable. Replay store, on chain status check,
+blockhash check, per owner lock and judge failure spends
+nothing are shared with the PDA path. PDA credits and EVALC
+are bought separately and never converted, so accepting both
+cannot double spend one purchase. Seller suite 28 tests.
+
+Live proof, twice on devnet. First: grounded sample scored
+5/5/5, verdict ship, paid_with evalc, buyer EVALC 10.00 to
+9.00, seller 0.99 to 1.98, spend tx
+`3KXyAbNWaSVKPszDbjSvKQ5k8st3s9PEz66Qd3RreKE22CNNnmuBtaEJxuFSx8giuY3UsmudUSzeXCqqWRDLEnVX`.
+Second, after hardening: score 5/5/5 ship, buyer 9.00 to 8.00,
+seller 1.98 to 2.97 with 0.03 withheld in total, USDC unchanged
+at 19.64, spend tx
+`3TjAgzFcfsUt4yiRRx44uNFpuTRCTy8qZLwpG6jXLkSTUN6Vgx4WBWLZsqEqA4vS4gKuRo2Y97e1YsRUobeDQpGG`
+(https://explorer.solana.com/tx/3TjAgzFcfsUt4yiRRx44uNFpuTRCTy8qZLwpG6jXLkSTUN6Vgx4WBWLZsqEqA4vS4gKuRo2Y97e1YsRUobeDQpGG?cluster=devnet),
+and resubmitting the same signed transaction answered 409
+spend_tx_reused with the balance unchanged.
+Buyer: `.venv/bin/python -m buyer.evaluate --pay-with evalc --sample grounded`.
+
+Second tool review: Gemini and Groq both reported no real bugs
+in the EVALC spend verifier and flow. Hardening from self
+review, applied and tested: exact meta deltas instead of
+balance read comparison, mint and owner verification on token
+balance reads, a size cap on spend_tx, and a replay store write
+failure no longer withholds a score that was already paid for.
+
+Honest limits: withheld fees are collectable only by the
+seller wallet as withdraw withheld authority. The seller
+EVALC token account must exist before token spends are
+accepted; it does on devnet. Devnet only, never mainnet.

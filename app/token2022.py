@@ -380,13 +380,38 @@ def account_data(rpc_url: str, address: Pubkey) -> bytes | None:
     return base64.b64decode(result["value"]["data"][0])
 
 
-def token_balance(rpc_url: str, ata: Pubkey) -> int | None:
-    """Base unit balance of a token account, None if it is absent."""
-    data = account_data(rpc_url, ata)
-    if data is None:
+def token_balance(
+    rpc_url: str,
+    ata: Pubkey,
+    expected_mint: Pubkey | None = None,
+    expected_owner: Pubkey | None = None,
+) -> int | None:
+    """Base unit balance of a token account, None if it is absent.
+
+    When expected mint or owner are given, the account bytes must
+    match them (mint at offset 0, owner at offset 32, amount at
+    offset 64) and the account must be owned by Token 2022. An
+    associated token address alone is never trusted as proof of
+    what the account holds.
+    """
+    result = rpc(
+        rpc_url,
+        "getAccountInfo",
+        [str(ata), {"encoding": "base64", "commitment": "confirmed"}],
+    )
+    value = result["value"]
+    if value is None:
         return None
+    if expected_mint is not None or expected_owner is not None:
+        if value.get("owner") != str(TOKEN_2022_PROGRAM_ID):
+            raise ValueError("token account is not owned by Token 2022")
+    data = base64.b64decode(value["data"][0])
     if len(data) < 72:
         raise ValueError("token account too short")
+    if expected_mint is not None and data[0:32] != bytes(expected_mint):
+        raise ValueError("token account mint mismatch")
+    if expected_owner is not None and data[32:64] != bytes(expected_owner):
+        raise ValueError("token account owner mismatch")
     return struct.unpack_from("<Q", data, 64)[0]
 
 
