@@ -1,0 +1,14 @@
+{
+  "mint": "FbakDJikCet3bqqZzrAhkhbM1Z6qnxJtaver5eTTH5pZ",
+  "mintAuthorityPda": "5mBDLB87oZRjkeDXxDWStJE33MvcLA193dGySydzcaJv",
+  "programId": "EMmpTo7dpwJ3Jpnqx9wwhT9WoQfgZy47hU19gv3q7rGF",
+  "decimals": 2,
+  "transferFeeBasisPoints": 100,
+  "transferFeeMaximum": 100,
+  "name": "evalscore credit",
+  "symbol": "EVALC",
+  "uri": "https://github.com/Sharif899/evalscore",
+  "createSignature": "4vBCbFSNKWYUKbULW64j9XkLp21NM4j3zavuUaFrn8a7qDo5qkiV21nW3ATUvHZgsMerkdBYPtVjc3QSiss8mRhB",
+  "explorerMint": "https://explorer.solana.com/address/FbakDJikCet3bqqZzrAhkhbM1Z6qnxJtaver5eTTH5pZ?cluster=devnet",
+  "explorerCreateTx": "https://explorer.solana.com/tx/4vBCbFSNKWYUKbULW64j9XkLp21NM4j3zavuUaFrn8a7qDo5qkiV21nW3ATUvHZgsMerkdBYPtVjc3QSiss8mRhB?cluster=devnet"
+}

@@ -221,3 +221,100 @@ USDC 19.86 → 19.85.
 - **Keys:** no private key, seed phrase or API key is printed,
   logged or committed anywhere in this project. The judge key comes
   from the Secure Vault surrogate at runtime.
+
+## Week 3: credit token on Token 2022 (Tue 15 Dec 2026)
+
+The prepaid credits are now also a real Token 2022 token:
+**evalscore credit (EVALC)**, mint
+`FbakDJikCet3bqqZzrAhkhbM1Z6qnxJtaver5eTTH5pZ`, decimals 2, so
+one evaluation costs 1.00 token and a $0.10 top up buys 10.00.
+Public facts are in `week3.json`. Explorer:
+https://explorer.solana.com/address/FbakDJikCet3bqqZzrAhkhbM1Z6qnxJtaver5eTTH5pZ?cluster=devnet
+
+Extensions on the mint, decoded from raw TLV bytes by
+`app/token2022.py` and cross checked against the RPC parsed
+view (`scripts/week3_balances.py` prints both, they match):
+
+- **Transfer fee config:** 100 basis points (1 percent),
+  maximum fee 1.00 token. Two decimals are deliberate: at zero
+  decimals the fee on a one credit transfer would round up to a
+  whole credit; at two decimals it withholds exactly 0.01.
+- **Metadata pointer** to the mint itself, plus **token
+  metadata** in the mint account: name evalscore credit, symbol
+  EVALC, uri this repo.
+
+**Mint authority is the Anchor program PDA**
+(`5mBDLB87oZRjkeDXxDWStJE33MvcLA193dGySydzcaJv`, seeds
+`["mint_authority"]`), never a wallet. The program gained a
+third instruction, `mint_credit_tokens(amount)`: ADMIN (seller)
+signer only, amount capped at 100.00 per call, mint and
+destination checked by hand against the Token 2022 layouts
+(mint authority must be exactly the PDA, decimals must match,
+destination must be a Token 2022 account for this mint owned by
+the named buyer, extended account type bytes verified), then a
+`MintToChecked` CPI signed with the PDA seeds. No anchor-spl
+dependency; the checks are explicit in
+`evalscore-anchor/programs/evalscore-anchor/src/instructions/mint_credit_tokens.rs`.
+Bootstrap note: initializing token metadata requires the mint
+authority to sign and a PDA cannot sign a client transaction, so
+the creation transaction starts with the seller as mint
+authority, initializes the extensions and metadata, and its
+last instruction hands mint authority to the PDA, atomically.
+The transfer fee authorities stay with the seller wallet so the
+fee can be governed and withheld fees collected (for example
+`spl-token withdraw-withheld-tokens`); that is a deliberate,
+documented trust point, unlike minting, which no wallet can do.
+
+**Buying is one atomic transaction** (`buyer/buy_credit_tokens.py`,
+signed by buyer and seller): create the buyer credit ATA if
+needed, `TransferChecked` $0.10 devnet USDC buyer to seller,
+then `mint_credit_tokens` mints 10.00 EVALC to the buyer. The
+buyer cannot pay without receiving tokens and tokens cannot be
+minted without the payment in the same transaction. That is
+stronger than the Week 2 x402 top up, where settlement and the
+credit top up are two steps. **Transferring**
+(`buyer/transfer_credit_tokens.py`) uses
+`TransferCheckedWithFee` with the expected fee stated in the
+instruction, so Token 2022 rejects the transfer if the real fee
+ever differs from what the sender agreed to.
+
+Proven live Tue 15 Dec 2026, all devnet:
+
+| Step | Evidence |
+| --- | --- |
+| Program upgrade deployed | Slot 533199753, then hardening redeploy slot 533200435. Program `EMmpTo7dpwJ3Jpnqx9wwhT9WoQfgZy47hU19gv3q7rGF` |
+| Token created, authority handed to PDA | Tx `4vBCbFSNKWYUKbULW64j9XkLp21NM4j3zavuUaFrn8a7qDo5qkiV21nW3ATUvHZgsMerkdBYPtVjc3QSiss8mRhB`. Mint authority reads back as the PDA, supply 0, three extensions decode raw and parsed identically |
+| Buy 10 credits for $0.10 USDC, atomic | Tx `5cc2JqnA3Bdj4GDuyqfauiEdFGnfgrPTSBUFvauTg24gC9yX25Q7AVQURQh3VwjJik8aR8ZHCzN784yV6523qMBm`. Buyer USDC 19.85 to 19.75, EVALC 0.00 to 10.00 |
+| Transfer 1.00 EVALC buyer to seller, fee withheld | Tx `2gyQU5eJ8SLYSAxTkSNENcAERoXo4Q2F6bFSDu7bmNwf9kP3N2Yh5hPFPzbtXrsLdnbvT4wqa5qASTBArmFbwxRA`. Buyer 10.00 to 9.00, seller receives 0.99, withheld amount in the seller token account reads 1 base unit (0.01) |
+| Buy 1 more credit after hardening redeploy | Tx `2MjdFzkYiXy2cjHi46AvSoJ5WxxhYHcX7NG35BnjRAT2rLrr7sdrbnBmrWobDnSSZxPXvY7XoFvuANTUxjv96JFD`. Buyer USDC 19.75 to 19.74, EVALC 9.00 to 10.00, supply 11.00 |
+
+Tests: Anchor LiteSVM 11 passed (6 Week 2 credits, 5 Week 3
+mint: happy path plus stranger cannot mint, zero and over cap
+amounts fail, destination owner mismatch fails, mint not
+controlled by the PDA fails). Python seller suite 16 passed
+(10 existing, 6 new Token 2022: raw TLV decode against the
+layout verified on a real devnet mint, fee rounding and cap,
+PDA pinning, instruction encodings). Second tool review:
+Gemini and Groq reviewed the new program and client code. Groq
+reported no real security bugs. Gemini mostly raised generic
+points that the live proof already answers (base mint offsets
+do not shift with extensions, the owner check runs in the
+handler before the CPI, devnet USDC is on the legacy token
+program); its one useful hardening, verifying the extended
+account type bytes, was applied, retested and redeployed, then
+proven with the 1 credit buy above.
+
+Run it:
+
+```bash
+.venv/bin/python scripts/week3_create_credit_token.py  # once, idempotent
+.venv/bin/python -m buyer.buy_credit_tokens            # $0.10, 10.00 EVALC
+.venv/bin/python -m buyer.transfer_credit_tokens       # 1.00, fee 0.01
+.venv/bin/python scripts/week3_balances.py             # balances + decode
+```
+
+Honest limits: the credit token is not yet accepted by
+`POST /evaluate/credits`, which still spends the Week 2 PDA
+balance; wiring token spend into the seller is the natural next
+layer. Withheld fees are collectable only by the seller wallet
+as withdraw withheld authority. Devnet only, never mainnet.
