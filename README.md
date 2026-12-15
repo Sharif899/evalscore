@@ -398,11 +398,16 @@ the owner, under Token 2022), judges first, then submits, then
 verifies exact deltas in the confirmed transaction meta: buyer
 minus 1.00, seller plus 0.99, the 0.01 fee withheld in the
 seller token account. Balance reads are only the fallback when
-meta is unavailable. Replay store, on chain status check,
+meta is unavailable. The spend signature is atomically reserved in the replay
+store under a file lock before judging, so the same signed
+transaction cannot score twice across seller processes or
+burn judge quota by failing after judging; a failed attempt
+burns that transaction, never the balance, and the buyer
+signs a fresh one. Replay store, on chain status check,
 blockhash check, per owner lock and judge failure spends
 nothing are shared with the PDA path. PDA credits and EVALC
 are bought separately and never converted, so accepting both
-cannot double spend one purchase. Seller suite 28 tests.
+cannot double spend one purchase. Seller suite 30 tests.
 
 Live proof, twice on devnet. First: grounded sample scored
 5/5/5, verdict ship, paid_with evalc, buyer EVALC 10.00 to
@@ -417,8 +422,14 @@ and resubmitting the same signed transaction answered 409
 spend_tx_reused with the balance unchanged.
 Buyer: `.venv/bin/python -m buyer.evaluate --pay-with evalc --sample grounded`.
 
-Second tool review: Gemini and Groq both reported no real bugs
-in the EVALC spend verifier and flow. Hardening from self
+Second tool review: Gemini reported no real bugs in the full
+EVALC spend code. Groq reported no exploitable bugs in the
+verifier, and its race claim was false inside one process
+(per owner lock) but real across seller processes sharing the
+data directory, which the atomic signature reservation above
+now closes. Copilot, Claude and Codex could not run here: no
+Claude or Copilot CLI, Codex not logged in, GitHub CLI not
+logged in. Hardening from self
 review, applied and tested: exact meta deltas instead of
 balance read comparison, mint and owner verification on token
 balance reads, a size cap on spend_tx, and a replay store write

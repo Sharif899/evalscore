@@ -287,3 +287,42 @@ def test_evalc_oversized_spend_tx_refused(tmp_store, no_chain):
         "/evaluate/credits", json=_body(owner, "A" * 3000)
     )
     assert reply.status_code == 422
+
+
+def test_reserve_is_atomic_across_store_instances(tmp_path):
+    """Two seller processes share the data directory: the second
+    store instance must see the first instance's claim, so the
+    same signed spend cannot score twice across processes."""
+    path = tmp_path / "used.json"
+    first = credits.UsedSignatureStore(path)
+    second = credits.UsedSignatureStore(path)
+    assert first.reserve("sig-one") is True
+    assert second.reserve("sig-one") is False
+    assert second.reserve("sig-two") is True
+    assert first.reserve("sig-two") is False
+
+
+def test_judge_failure_burns_tx_not_balance(
+    monkeypatch, tmp_store, no_chain
+):
+    """A spend tx is claimed before judging, so resubmitting the
+    same tx after a judge failure answers 409 and never judges
+    twice. The buyer balance is unspent; a fresh tx retries."""
+    owner = Keypair()
+    _fake_balances(monkeypatch, owner, [1000], [99])
+    judge_calls: list = []
+
+    async def _judge(response, context=None, prompt=None):
+        from app.judge import JudgeError
+
+        judge_calls.append(1)
+        raise JudgeError("gemini down")
+
+    monkeypatch.setattr(credits, "judge_response", _judge)
+    spend_tx = make_token_tx(owner)
+    first = client.post("/evaluate/credits", json=_body(owner, spend_tx))
+    assert first.status_code == 502
+    second = client.post("/evaluate/credits", json=_body(owner, spend_tx))
+    assert second.status_code == 409
+    assert second.json()["error"] == "spend_tx_reused"
+    assert judge_calls == [1]

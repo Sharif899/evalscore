@@ -55,6 +55,7 @@ Design (why this shape):
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import base64
 import hashlib
 import json
@@ -132,20 +133,52 @@ class UsedSignatureStore:
                     )
         return self._signatures
 
-    def contains(self, signature: str) -> bool:
-        return signature in self._load()
+    def _reload(self) -> set[str]:
+        self._signatures = None
+        return self._load()
 
-    def add(self, signature: str) -> None:
-        signatures = self._load()
-        if signature in signatures:
-            return
-        signatures.add(signature)
+    def _write(self, signatures: set[str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(
             json.dumps(sorted(signatures), indent=2), encoding="utf-8"
         )
         tmp.replace(self.path)
+
+    def contains(self, signature: str) -> bool:
+        return signature in self._load()
+
+    def reserve(self, signature: str) -> bool:
+        """Atomically claim a spend signature before judging.
+
+        The claim is taken under an exclusive file lock and the
+        store is reloaded from disk inside the lock, so two
+        seller processes sharing the data directory cannot both
+        judge and serve a score for the same signed spend, and
+        the same transaction cannot burn judge quota repeatedly
+        by failing after judging. A reserved transaction that
+        later fails is not released: the buyer balance is
+        unspent unless the spend landed, and the buyer signs a
+        fresh transaction for the retry. Returns False when the
+        signature was already claimed.
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(".lock")
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            signatures = self._reload()
+            if signature in signatures:
+                return False
+            signatures.add(signature)
+            self._write(signatures)
+            return True
+
+    def add(self, signature: str) -> None:
+        signatures = self._load()
+        if signature in signatures:
+            return
+        signatures.add(signature)
+        self._write(signatures)
 
 
 # Module-level store; tests replace this with a tmp-path instance.
@@ -595,7 +628,15 @@ async def evaluate_with_credits(
             else None
         )
 
-        if used_signatures.contains(signature):
+        try:
+            claimed = used_signatures.reserve(signature)
+        except OSError as exc:
+            raise CreditError(
+                502,
+                "spend_store_unavailable",
+                "could not reserve the spend transaction; retry shortly",
+            ) from exc
+        if not claimed:
             raise CreditError(
                 409,
                 "spend_tx_reused",
@@ -740,9 +781,9 @@ async def evaluate_with_credits(
             used_signatures.add(signature)
         except OSError:
             # The spend already landed and the score is owed. A
-            # store write failure must not withhold it; replay is
-            # still caught by the on-chain status and blockhash
-            # checks on any resubmission.
+            # store write failure must not withhold it; the signature was
+            # already reserved before judging, so replay is
+            # still refused.
             logger.exception("could not persist used spend signature")
 
         overall = round(
