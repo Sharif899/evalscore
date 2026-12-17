@@ -89,3 +89,4 @@ class Settings:
 
 
 settings = Settings()
+settings.credit_token_mint = os.environ.get("CREDIT_TOKEN_MINT", "")
