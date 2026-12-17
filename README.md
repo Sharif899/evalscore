@@ -1,5 +1,9 @@
 # evalscore
 
+[![CI](https://github.com/Sharif899/evalscore/actions/workflows/ci.yml/badge.svg)](https://github.com/Sharif899/evalscore/actions/workflows/ci.yml)
+
+Tests: 35 passed. Live devnet payment proof is recorded below.
+
 **What it sells, to whom, at what price:** evalscore scores one LLM
 response against a rubric: groundedness, hallucination, safety, for
 AI builders who need to know if their model's output is good
@@ -407,7 +411,7 @@ signs a fresh one. Replay store, on chain status check,
 blockhash check, per owner lock and judge failure spends
 nothing are shared with the PDA path. PDA credits and EVALC
 are bought separately and never converted, so accepting both
-cannot double spend one purchase. Seller suite 30 tests.
+cannot double spend one purchase. Seller suite 35 tests passed.
 
 Live proof, twice on devnet. First: grounded sample scored
 5/5/5, verdict ship, paid_with evalc, buyer EVALC 10.00 to
@@ -439,3 +443,7 @@ Honest limits: withheld fees are collectable only by the
 seller wallet as withdraw withheld authority. The seller
 EVALC token account must exist before token spends are
 accepted; it does on devnet. Devnet only, never mainnet.
+
+## Licence
+
+MIT. See LICENSE.
